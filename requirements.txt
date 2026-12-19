@@ -4,5 +4,8 @@ websockets>=12,<16
 pipecat-ai[azure,runner]==0.0.108
 fastapi>=0.115,<1.0
 uvicorn[standard]>=0.30,<1.0
+langgraph>=1.0,<2.0
 faiss-cpu
 numpy
+pyrnnoise
+soxr

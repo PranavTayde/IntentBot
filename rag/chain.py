@@ -57,7 +57,8 @@ or a restricted financial question, return OTHER_QUERY.
             {"role": "user", "content": message},
         ],
         temperature=0,
-        max_tokens=100,
+        max_completion_tokens=100,
+        reasoning_effort="none",
     )
 
     classification = (result.choices[0].message.content or "").strip()
@@ -144,7 +145,8 @@ async def answer_question(
             },
         ],
         temperature=0,
-        max_tokens=160,
+        max_completion_tokens=160,
+        reasoning_effort="none",
     )
     answer = result.choices[0].message.content
     if not answer or not answer.strip():

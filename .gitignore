@@ -8,3 +8,8 @@ frontend/dist/
 .coverage
 *.log
 .venv
+
+
+# macOS system files
+.DS_Store
+**/.DS_Store

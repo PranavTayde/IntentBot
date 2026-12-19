@@ -42,7 +42,7 @@ class Settings:
     azure_speech_key: Optional[str] = None
     azure_speech_region: Optional[str] = None
     azure_speech_endpoint: Optional[str] = None
-    azure_speech_voice: str = "hi-IN-SwaraNeural"
+    azure_speech_voice: str = "en-IN-Diya:DragonHDLatestNeural"
     azure_openai_endpoint: Optional[str] = None
     azure_openai_api_key: Optional[str] = None
     azure_openai_deployment: Optional[str] = None
@@ -80,7 +80,7 @@ class Settings:
             azure_speech_key=optional_env("AZURE_SPEECH_KEY"),
             azure_speech_region=optional_env("AZURE_SPEECH_REGION"),
             azure_speech_endpoint=optional_env("AZURE_SPEECH_ENDPOINT"),
-            azure_speech_voice=os.getenv("AZURE_SPEECH_VOICE", "hi-IN-SwaraNeural"),
+            azure_speech_voice=os.getenv("AZURE_SPEECH_VOICE", "en-IN-Diya:DragonHDLatestNeural"),
             azure_openai_endpoint=optional_env("AZURE_OPENAI_ENDPOINT"),
             azure_openai_api_key=azure_api_key,
             azure_openai_deployment=optional_env("AZURE_OPENAI_DEPLOYMENT"),

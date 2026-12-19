@@ -8,9 +8,16 @@ import { Headphones, LoaderCircle, Mic, MicOff, Phone, ShieldCheck, Sparkles, Vo
 type SessionState = "idle" | "requesting-mic" | "connecting" | "starting-assistant" | "connected" | "disconnecting" | "ended" | "error";
 type Speaker = "You" | "Bajaj assistant";
 type ChatRole = "user" | "assistant";
-type Message = { id: number; speaker: Speaker; text: string };
+type Message = { id: number; speaker: Speaker; text: string; asrConfidence?: number | null };
 type ChatTurn = { role: ChatRole; content: string };
-type AssistantReply = { reply: string; end_call: boolean };
+type AssistantReply = {
+  reply: string;
+  end_call: boolean;
+  missing_fields?: string[];
+  pan_fallback_required?: boolean;
+  pan_step?: string | null;
+  pan_warnings?: string[];
+};
 type PendingSpeech = {
   generation: number;
   resolve: () => void;
@@ -72,9 +79,10 @@ function requestMicrophone(): Promise<MediaStream> {
 
     navigator.mediaDevices.getUserMedia({
       audio: {
-        echoCancellation: { ideal: true },
-        noiseSuppression: { ideal: true },
-        autoGainControl: { ideal: true },
+        channelCount: 1,
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
       },
     }).then(
       (stream) => {
@@ -95,11 +103,17 @@ function requestMicrophone(): Promise<MediaStream> {
 
 async function requestAssistantReply(
   messages: ChatTurn[],
+  sessionId: string,
+  asrConfidence?: number | null,
 ): Promise<AssistantReply> {
   const response = await fetch("/api/chat", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ messages}),
+    body: JSON.stringify({
+      messages,
+      session_id: sessionId,
+      asr_confidence: asrConfidence ?? null,
+    }),
   });
   const result = (await response.json()) as Partial<AssistantReply> & { detail?: string };
   if (!response.ok) throw new Error(result.detail || "The Azure OpenAI request failed.");
@@ -107,10 +121,16 @@ async function requestAssistantReply(
   return {
     reply: result.reply,
     end_call: result.end_call ?? false,
+    missing_fields: result.missing_fields ?? [],
+    pan_fallback_required: result.pan_fallback_required ?? false,
+    pan_step: result.pan_step ?? null,
+    pan_warnings: result.pan_warnings ?? [],
   };
 }
 
-async function requestAzureTranscription(audio: Uint8Array): Promise<string> {
+async function requestAzureTranscription(
+  audio: Uint8Array,
+): Promise<{ text: string; confidence: number | null }> {
   const body = new ArrayBuffer(audio.byteLength);
   new Uint8Array(body).set(audio);
   const response = await fetch("/api/transcribe", {
@@ -118,9 +138,16 @@ async function requestAzureTranscription(audio: Uint8Array): Promise<string> {
     headers: { "Content-Type": "application/octet-stream" },
     body,
   });
-  const result = (await response.json()) as { text?: string; detail?: string };
+  const result = (await response.json()) as {
+    text?: string;
+    confidence?: number | null;
+    detail?: string;
+  };
   if (!response.ok) throw new Error(result.detail || "Azure Speech could not transcribe audio.");
-  return result.text?.trim() || "";
+  return {
+    text: result.text?.trim() || "",
+    confidence: result.confidence ?? null,
+  };
 }
 
 function floatToPcm16(samples: Float32Array, sampleRate: number): Uint8Array {
@@ -405,6 +432,8 @@ export default function App() {
   const silenceSamplesRef = useRef(0);
   const speechStartedRef = useRef(false);
   const conversationRef = useRef<ChatTurn[]>([]);
+  const sessionIdRef = useRef<string>("");
+  const chatAbortRef = useRef<AbortController | null>(null);
   const activeRef = useRef(false);
   const mutedRef = useRef(false);
   const busyRef = useRef(false);
@@ -412,11 +441,35 @@ export default function App() {
   const [muted, setMuted] = useState(false);
   const [errorText, setErrorText] = useState("");
   const [messages, setMessages] = useState<Message[]>([]);
+  const [lastAsrConfidence, setLastAsrConfidence] = useState<number | null>(null);
+  const [panFallbackOpen, setPanFallbackOpen] = useState(false);
+  const [panInput, setPanInput] = useState("");
+  const [panSubmitError, setPanSubmitError] = useState("");
+  const [panSubmitting, setPanSubmitting] = useState(false);
 
-  const addMessage = (speaker: Speaker, text: string) => {
+  const addMessage = (speaker: Speaker, text: string, asrConfidence?: number | null) => {
     const cleanText = text.trim();
     if (!cleanText) return;
-    setMessages((current) => [...current, { id: Date.now() + Math.random(), speaker, text: cleanText }]);
+    setMessages((current) => [
+      ...current,
+      { id: Date.now() + Math.random(), speaker, text: cleanText, asrConfidence },
+    ]);
+  };
+
+  const syncSttMode = (reply: AssistantReply) => {
+    const hasPanWarning = Boolean(reply.pan_warnings && reply.pan_warnings.length > 0);
+    const awaitingConfirmation = reply.pan_step === "confirm";
+    const nextIsPan =
+      !awaitingConfirmation &&
+      !reply.pan_fallback_required &&
+      (reply.missing_fields?.[0] === "pan_number" || hasPanWarning);
+    if (voiceSocketRef.current?.readyState === WebSocket.OPEN) {
+      voiceSocketRef.current.send(JSON.stringify({
+        type: "stt_mode",
+        mode: nextIsPan ? "pan" : "general",
+      }));
+    }
+    setPanFallbackOpen(Boolean(reply.pan_fallback_required || hasPanWarning));
   };
 
   const resetUtterance = () => {
@@ -432,6 +485,8 @@ export default function App() {
     speechStartCandidateGapSamplesRef.current = 0;
   };
   const stopAssistantSpeech = (vadDetectedAt?: number) => {
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = null;
     if (!assistantSpeakingRef.current) return;
     const interruptedSpeech = pendingSpeechRef.current;
     const stopStartedAt = performance.now();
@@ -657,27 +712,245 @@ export default function App() {
 
 };
 
-  const processRecognizedTranscript = async (cleanText: string) => {
+  const beginStreamedTts = async (
+    generation: number,
+  ): Promise<{ completion: Promise<void> }> => {
+    if (!playbackContextRef.current) {
+      playbackContextRef.current = new AudioContext();
+    }
+    const context = playbackContextRef.current;
+    await context.resume();
+
+    assistantSpeakingRef.current = true;
+    if (voiceSocketRef.current?.readyState === WebSocket.OPEN) {
+      voiceSocketRef.current.send(JSON.stringify({
+        type: "assistant_speaking",
+        speaking: true,
+      }));
+    }
+
+    await createTtsSocket(
+      ttsSocketRef,
+      ttsReadyRef,
+      playbackContextRef,
+      nextPlayTimeRef,
+      ttsSourcesRef,
+      assistantSpeakingRef,
+      readyCancelRef,
+      pendingSpeechRef,
+      staleAudioChunksRef,
+    );
+    if (generation !== speechGenerationRef.current) {
+      throw new DOMException("Speech was interrupted.", "AbortError");
+    }
+    nextPlayTimeRef.current = context.currentTime + 0.03;
+
+    let resolveCompletion!: () => void;
+    let rejectCompletion!: (error: Error) => void;
+    const completion = new Promise<void>((resolve, reject) => {
+      resolveCompletion = resolve;
+      rejectCompletion = reject;
+    });
+    pendingSpeechRef.current = {
+      generation,
+      resolve: resolveCompletion,
+      reject: rejectCompletion,
+      audioSources: 0,
+      audioBytes: 0,
+      audioPeak: 0,
+      streamDone: false,
+      settled: false,
+    };
+    return { completion };
+  };
+
+  const processRecognizedTranscript = async (
+    cleanText: string,
+    asrConfidence?: number | null,
+  ) => {
     if (!activeRef.current || mutedRef.current || busyRef.current || !cleanText.trim()) return;
     busyRef.current = true;
     setErrorText("");
+    if (typeof asrConfidence === "number") setLastAsrConfidence(asrConfidence);
+
+    const controller = new AbortController();
+    chatAbortRef.current = controller;
+    const generation = ++speechGenerationRef.current;
+    const assistantMsgId = Date.now() + Math.random();
+    let ttsPlaybackDone: Promise<void> | null = null;
+    let sentAnyChunk = false;
+    let finalReply: AssistantReply | null = null;
+    let streamedText = "";
 
     try {
-      addMessage("You", cleanText);
+      addMessage("You", cleanText, asrConfidence);
       conversationRef.current = [...conversationRef.current, { role: "user", content: cleanText }];
-      const assistantReply = await requestAssistantReply(conversationRef.current);
-      if (!activeRef.current) return;
-      conversationRef.current = [
-        ...conversationRef.current,
-        { role: "assistant", content: assistantReply.reply },
-      ];
-      addMessage("Bajaj assistant", assistantReply.reply);
-      await speakAndResume(assistantReply.reply, assistantReply.end_call);
+
+      const response = await fetch("/api/chat/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          messages: conversationRef.current,
+          session_id: sessionIdRef.current,
+          asr_confidence: asrConfidence ?? null,
+        }),
+        signal: controller.signal,
+      });
+
+      if (!response.ok || !response.body) {
+        throw new Error("Streaming endpoint unavailable");
+      }
+
+      setMessages((current) => [
+        ...current,
+        { id: assistantMsgId, speaker: "Bajaj assistant", text: "" },
+      ]);
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let sseBuffer = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!activeRef.current || generation !== speechGenerationRef.current) return;
+
+        sseBuffer += decoder.decode(value, { stream: true });
+        const events = sseBuffer.split("\n\n");
+        sseBuffer = events.pop() ?? "";
+
+        for (const rawEvent of events) {
+          const line = rawEvent.trim();
+          if (!line.startsWith("data:")) continue;
+          const payload = JSON.parse(line.slice(5).trim()) as {
+            type?: string;
+            text?: string;
+            message?: string;
+            reply?: string;
+            end_call?: boolean;
+            missing_fields?: string[];
+            pan_fallback_required?: boolean;
+            pan_step?: string | null;
+            pan_warnings?: string[];
+          };
+
+          if (payload.type === "token" && payload.text) {
+            streamedText += payload.text;
+            const nextText = streamedText;
+            setMessages((current) =>
+              current.map((message) => (message.id === assistantMsgId ? { ...message, text: nextText } : message)),
+            );
+          } else if (payload.type === "sentence" && payload.text) {
+            if (!ttsPlaybackDone) {
+              const started = await beginStreamedTts(generation);
+              ttsPlaybackDone = started.completion;
+            }
+            if (
+              generation === speechGenerationRef.current &&
+              ttsSocketRef.current?.readyState === WebSocket.OPEN
+            ) {
+              sentAnyChunk = true;
+              ttsSocketRef.current.send(JSON.stringify({
+                type: "speak_chunk",
+                text: payload.text,
+                generation,
+              }));
+            }
+          } else if (payload.type === "done") {
+            finalReply = {
+              reply: payload.reply || streamedText,
+              end_call: payload.end_call ?? false,
+              missing_fields: payload.missing_fields ?? [],
+              pan_fallback_required: payload.pan_fallback_required ?? false,
+              pan_step: payload.pan_step ?? null,
+              pan_warnings: payload.pan_warnings ?? [],
+            };
+          } else if (payload.type === "error") {
+            throw new Error(payload.message || "Streaming chat failed.");
+          }
+        }
+      }
+
+      if (!activeRef.current || generation !== speechGenerationRef.current) return;
+      const resolvedReply = finalReply?.reply || streamedText;
+      if (resolvedReply) {
+        setMessages((current) =>
+          current.map((message) => (message.id === assistantMsgId ? { ...message, text: resolvedReply } : message)),
+        );
+        conversationRef.current = [
+          ...conversationRef.current,
+          { role: "assistant", content: resolvedReply },
+        ];
+      }
+      if (finalReply) syncSttMode(finalReply);
+
+      if (sentAnyChunk && ttsSocketRef.current?.readyState === WebSocket.OPEN) {
+        ttsSocketRef.current.send(JSON.stringify({ type: "end_stream", generation }));
+        await ttsPlaybackDone;
+        if (generation !== speechGenerationRef.current) return;
+        assistantSpeakingRef.current = false;
+        if (voiceSocketRef.current?.readyState === WebSocket.OPEN) {
+          voiceSocketRef.current.send(JSON.stringify({ type: "assistant_speaking", speaking: false }));
+        }
+        if (finalReply?.end_call) {
+          disconnect(true);
+        } else {
+          busyRef.current = false;
+        }
+      } else if (resolvedReply) {
+        await speakAndResume(resolvedReply, Boolean(finalReply?.end_call));
+      } else {
+        busyRef.current = false;
+      }
     } catch (error) {
+      if (controller.signal.aborted) {
+        busyRef.current = false;
+        return;
+      }
+      // Clean fallback to non-streaming /api/chat if streaming fails
+      setMessages((current) => current.filter((message) => message.id !== assistantMsgId || message.text.trim() !== ""));
       busyRef.current = false;
       if (activeRef.current) {
         setErrorText(error instanceof Error ? error.message : "Unable to process the voice response.");
       }
+    } finally {
+      if (chatAbortRef.current === controller) chatAbortRef.current = null;
+    }
+  };
+
+  const submitFallbackPan = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!sessionIdRef.current || !panInput.trim() || panSubmitting) return;
+    setPanSubmitting(true);
+    setPanSubmitError("");
+    try {
+      const response = await fetch(
+        `/api/session/${encodeURIComponent(sessionIdRef.current)}/pan-submit`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pan_number: panInput.trim().toUpperCase(), source: "magic_link" }),
+        },
+      );
+      const result = (await response.json()) as Partial<AssistantReply> & { detail?: string };
+      if (!response.ok) {
+        throw new Error(result.detail || "Invalid PAN format. Expected 10 characters (e.g. ABCDE1234F).");
+      }
+      setPanFallbackOpen(false);
+      setPanInput("");
+      if (result.reply) {
+        syncSttMode(result as AssistantReply);
+        conversationRef.current = [
+          ...conversationRef.current,
+          { role: "assistant", content: result.reply },
+        ];
+        addMessage("Bajaj assistant", result.reply);
+        void speakAndResume(result.reply, Boolean(result.end_call));
+      }
+    } catch (err) {
+      setPanSubmitError(err instanceof Error ? err.message : "Could not submit PAN.");
+    } finally {
+      setPanSubmitting(false);
     }
   };
 
@@ -687,14 +960,14 @@ export default function App() {
     setErrorText("");
 
     try {
-      const cleanText = await requestAzureTranscription(audio);
+      const transcription = await requestAzureTranscription(audio);
       if (!activeRef.current) return;
-      if (!cleanText) {
+      if (!transcription.text) {
         busyRef.current = false;
         return;
       }
       busyRef.current = false;
-      await processRecognizedTranscript(cleanText);
+      await processRecognizedTranscript(transcription.text, transcription.confidence);
     } catch (error) {
       busyRef.current = false;
       if (activeRef.current) {
@@ -724,6 +997,7 @@ export default function App() {
         text?: string;
         message?: string;
         detected_at?: number;
+        confidence?: number | null;
       };
       try {
         payload = JSON.parse(event.data) as {
@@ -731,6 +1005,7 @@ export default function App() {
           text?: string;
           message?: string;
           detected_at?: number;
+          confidence?: number | null;
         };
       } catch {
         return;
@@ -757,7 +1032,7 @@ export default function App() {
           void speakAndResume(prompt);
         }
       } else if (payload.type === "transcript" && payload.text) {
-        void processRecognizedTranscript(payload.text);
+        void processRecognizedTranscript(payload.text, payload.confidence ?? null);
       } else if (payload.type === "error") {
         setErrorText(payload.message || "Voice activity processing failed.");
       }
@@ -775,7 +1050,7 @@ export default function App() {
     await audioContext.resume();
 
     const source = audioContext.createMediaStreamSource(stream);
-    const processor = audioContext.createScriptProcessor(4096, 1, 1);
+    const processor = audioContext.createScriptProcessor(2048, 1, 1);
     const silentGain = audioContext.createGain();
     silentGain.gain.value = 0;
 
@@ -960,10 +1235,15 @@ export default function App() {
     setSessionState("requesting-mic");
     setErrorText("");
     setMessages([]);
+    setLastAsrConfidence(null);
+    setPanFallbackOpen(false);
+    setPanInput("");
+    setPanSubmitError("");
     conversationRef.current = [];
     setMuted(false);
     mutedRef.current = false;
     busyRef.current = true;
+    sessionIdRef.current = crypto.randomUUID();
 
     try {
       if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
@@ -974,6 +1254,18 @@ export default function App() {
       // browser user activation; creating it after network requests can mute TTS.
       playbackContextRef.current = new AudioContext();
       await playbackContextRef.current.resume();
+
+      void createTtsSocket(
+        ttsSocketRef,
+        ttsReadyRef,
+        playbackContextRef,
+        nextPlayTimeRef,
+        ttsSourcesRef,
+        assistantSpeakingRef,
+        readyCancelRef,
+        pendingSpeechRef,
+        staleAudioChunksRef,
+      ).catch(() => undefined);
 
       const microphoneStream = await requestMicrophone();
       microphoneStreamRef.current = microphoneStream;
@@ -987,7 +1279,7 @@ export default function App() {
       }
       await startMicrophoneCapture(microphoneStream);
 
-      const greeting = await requestAssistantReply([]);
+      const greeting = await requestAssistantReply([], sessionIdRef.current);
       if (!activeRef.current) return;
       conversationRef.current = [{ role: "assistant", content: greeting.reply }];
       addMessage("Bajaj assistant", greeting.reply);
@@ -1003,10 +1295,24 @@ export default function App() {
   };
 
   const disconnect = (conversationEnded = false) => {
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = null;
     speechGenerationRef.current += 1;
     activeRef.current = false;
     busyRef.current = false;
     assistantSpeakingRef.current = false;
+    setLastAsrConfidence(null);
+    setPanFallbackOpen(false);
+    setPanInput("");
+    setPanSubmitError("");
+    const activeSessionId = sessionIdRef.current;
+    sessionIdRef.current = "";
+    if (activeSessionId) {
+      void fetch(`/api/session/${encodeURIComponent(activeSessionId)}`, {
+        method: "DELETE",
+        keepalive: true,
+      }).catch(() => undefined);
+    }
     readyCancelRef.current?.();
     readyCancelRef.current = null;
     pendingSpeechRef.current?.resolve();
@@ -1060,6 +1366,14 @@ export default function App() {
     speechGenerationRef.current += 1;
     activeRef.current = false;
     assistantSpeakingRef.current = false;
+    const activeSessionId = sessionIdRef.current;
+    sessionIdRef.current = "";
+    if (activeSessionId) {
+      void fetch(`/api/session/${encodeURIComponent(activeSessionId)}`, {
+        method: "DELETE",
+        keepalive: true,
+      }).catch(() => undefined);
+    }
     readyCancelRef.current?.();
     readyCancelRef.current = null;
     stopMicrophoneCapture();
@@ -1133,6 +1447,27 @@ export default function App() {
 
           {errorText && <p className="error-message" role="alert">{errorText}</p>}
 
+          {panFallbackOpen && active && (
+            <form className="pan-fallback-card" onSubmit={(e) => void submitFallbackPan(e)}>
+              <p className="pan-fallback-title">Secure PAN Link (WhatsApp / SMS Fallback)</p>
+              <div className="pan-fallback-row">
+                <input
+                  type="text"
+                  maxLength={10}
+                  value={panInput}
+                  onChange={(e) => setPanInput(e.target.value.toUpperCase())}
+                  placeholder="e.g. DJIPT4444M"
+                  aria-label="Enter 10-character PAN number"
+                  required
+                />
+                <button type="submit" disabled={panSubmitting}>
+                  {panSubmitting ? "Verifying…" : "Submit PAN"}
+                </button>
+              </div>
+              {panSubmitError && <span className="pan-fallback-error">{panSubmitError}</span>}
+            </form>
+          )}
+
           <div className="call-actions">
             {active ? (
               <>
@@ -1152,13 +1487,36 @@ export default function App() {
         </section>
 
         <section className="transcript-card" aria-label="Conversation transcript">
-          <div className="transcript-heading"><div><span className="section-label">LIVE NOTES</span><h2>Conversation</h2></div><span className="live-pill"><span /> LIVE</span></div>
+          <div className="transcript-heading"><div><span className="section-label">LIVE NOTES</span><h2>Conversation</h2></div><div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+            {lastAsrConfidence !== null && (
+              <span className="asr-pill" title="Latest Azure Speech ASR confidence">
+                ASR {Math.round(lastAsrConfidence * 100)}%
+              </span>
+            )}
+            <span className="live-pill"><span /> LIVE</span>
+          </div></div>
           <div className="transcript-content" aria-live="polite" aria-relevant="additions">
             {messages.length === 0 ? (
               <div className="empty-transcript"><span className="empty-icon"><Volume2 size={19} /></span><p>Your conversation will appear here</p><span>Start speaking whenever you’re ready.</span></div>
             ) : messages.map((message) => (
               <article className={`message ${message.speaker === "You" ? "from-user" : "from-assistant"}`} key={message.id}>
-                <span>{message.speaker}</span><p>{message.text}</p>
+                <div className="message-meta">
+                  <span>{message.speaker}</span>
+                  {message.speaker === "You" && typeof message.asrConfidence === "number" && (
+                    <span
+                      className={`asr-badge ${
+                        message.asrConfidence >= 0.8
+                          ? "asr-high"
+                          : message.asrConfidence >= 0.6
+                          ? "asr-medium"
+                          : "asr-low"
+                      }`}
+                    >
+                      ASR {Math.round(message.asrConfidence * 100)}%
+                    </span>
+                  )}
+                </div>
+                <p>{message.text}</p>
               </article>
             ))}
           </div>

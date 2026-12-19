@@ -28,8 +28,9 @@ def test_pipecat_vad_collector_segments_audio_and_requests_interruption() -> Non
             pushed_frames.append((frame, direction))
 
         collector.push_frame = capture_push
-        pre_roll = b"\x10\x00" * 2000
-        speech = b"\x20\x00" * 2000
+        # Realistic 16-bit speech level (little-endian 0x0800 = 2048, RMS = 2048.0)
+        pre_roll = b"\x00\x08" * 2000  # 0.125s (4,000 bytes)
+        speech = b"\x00\x08" * 6400    # 0.40s (12,800 bytes)
 
         await collector.process_frame(
             InputAudioRawFrame(audio=pre_roll, sample_rate=16000, num_channels=1),
@@ -48,15 +49,52 @@ def test_pipecat_vad_collector_segments_audio_and_requests_interruption() -> Non
             FrameDirection.DOWNSTREAM,
         )
 
-        speech_started = await events.get()
-        interruption = await events.get()
+        speech_started = await asyncio.wait_for(events.get(), timeout=1)
+        interruption = await asyncio.wait_for(events.get(), timeout=1)
         assert speech_started["type"] == "speech_started"
         assert interruption["type"] == "interruption"
         assert isinstance(speech_started["detected_at"], float)
-        assert interruption["detected_at"] == speech_started["detected_at"]
-        utterance = await events.get()
+        assert interruption["detected_at"] >= speech_started["detected_at"]
+        utterance = await asyncio.wait_for(events.get(), timeout=1)
         assert utterance == {"type": "utterance", "audio": pre_roll + speech}
         assert all(direction == FrameDirection.DOWNSTREAM for _, direction in pushed_frames)
+
+    asyncio.run(run())
+
+
+def test_pipecat_vad_collector_ignores_short_quiet_noise() -> None:
+    async def run() -> None:
+        events: asyncio.Queue = asyncio.Queue()
+        collector = VoiceActivityCollector(events)
+        collector.assistant_speaking = True
+
+        async def capture_push(_frame, _direction=FrameDirection.DOWNSTREAM) -> None:
+            return None
+
+        collector.push_frame = capture_push
+        pre_roll = b"\x10\x00" * 2000  # 0.125s, amplitude 16
+        noise = b"\x20\x00" * 2000     # 0.125s, amplitude 32
+
+        await collector.process_frame(
+            InputAudioRawFrame(audio=pre_roll, sample_rate=16000, num_channels=1),
+            FrameDirection.DOWNSTREAM,
+        )
+        await collector.process_frame(
+            VADUserStartedSpeakingFrame(),
+            FrameDirection.DOWNSTREAM,
+        )
+        await collector.process_frame(
+            InputAudioRawFrame(audio=noise, sample_rate=16000, num_channels=1),
+            FrameDirection.DOWNSTREAM,
+        )
+        await collector.process_frame(
+            VADUserStoppedSpeakingFrame(),
+            FrameDirection.DOWNSTREAM,
+        )
+
+        speech_started = await asyncio.wait_for(events.get(), timeout=1)
+        assert speech_started["type"] == "speech_started"
+        assert events.empty()
 
     asyncio.run(run())
 
@@ -240,7 +278,7 @@ def test_voice_websocket_streams_pcm_transcription_and_interruption(monkeypatch)
         azure_speech_key="speech-test-key",
         azure_speech_region="eastus",
         azure_openai_endpoint="https://example.openai.azure.com/",
-        azure_openai_deployment="gpt-4o-mini",
+        azure_openai_deployment="gpt-6-luna-critic",
     )
 
     with TestClient(create_app(settings)) as client:
@@ -278,7 +316,14 @@ def test_tts_websocket_handles_cancel_during_synthesis(monkeypatch) -> None:
         async def start(self) -> None:
             return None
 
-        async def speak(self, text, websocket, _response_id) -> None:
+        async def speak(
+            self,
+            text,
+            websocket,
+            _response_id,
+            *,
+            send_done: bool = True,
+        ) -> None:
             await websocket.send_json({"type": "speak_started", "text": text})
             await asyncio.Future()
 
@@ -296,7 +341,7 @@ def test_tts_websocket_handles_cancel_during_synthesis(monkeypatch) -> None:
         azure_speech_region="eastus",
         azure_speech_endpoint="https://speech-resource.cognitiveservices.azure.com",
         azure_openai_endpoint="https://example.openai.azure.com/",
-        azure_openai_deployment="gpt-4o-mini",
+        azure_openai_deployment="gpt-6-luna-critic",
     )
 
     with TestClient(create_app(settings)) as client:
@@ -333,7 +378,14 @@ def test_tts_websocket_reports_synthesis_failure(monkeypatch) -> None:
         async def start(self) -> None:
             return None
 
-        async def speak(self, _text, _websocket, _response_id) -> None:
+        async def speak(
+            self,
+            _text,
+            _websocket,
+            _response_id,
+            *,
+            send_done: bool = True,
+        ) -> None:
             raise RuntimeError("provider failure")
 
         async def interrupt(self) -> None:
@@ -348,7 +400,7 @@ def test_tts_websocket_reports_synthesis_failure(monkeypatch) -> None:
         azure_speech_key="speech-test-key",
         azure_speech_endpoint="https://speech-resource.cognitiveservices.azure.com",
         azure_openai_endpoint="https://example.openai.azure.com/",
-        azure_openai_deployment="gpt-4o-mini",
+        azure_openai_deployment="gpt-6-luna-critic",
     )
 
     with TestClient(create_app(settings)) as client:

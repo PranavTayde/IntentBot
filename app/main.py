@@ -1,4 +1,4 @@
-"""FastAPI application and Azure OpenAI chat endpoint."""
+"""FastAPI application and Azure OpenAI + LangGraph voice endpoints."""
 
 import asyncio
 import json
@@ -9,25 +9,26 @@ from typing import List, Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
 from openai import AsyncAzureOpenAI
 from pydantic import BaseModel, Field
 
+import app.speech as speech_module
 from app.config import Settings, get_settings
-from app.prompts import SYSTEM_PROMPT
+from app.graph import ConversationManager
 from app.speech import (
+    PipecatVADSession,
+    StreamingAzureTTS,
     initialize_tts,
     shutdown_tts,
-    StreamingAzureTTS,
     synthesize_azure_speech,
     transcribe_azure_speech,
-    PipecatVADSession,
+    transcribe_azure_speech_detailed,
 )
-from rag.chain import answer_question, classify_customer_message
 
 MAX_AUDIO_BYTES = 1_000_000
-# counter = 0
 
 
 class ChatMessage(BaseModel):
@@ -36,11 +37,29 @@ class ChatMessage(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    messages: List[ChatMessage] = Field(max_length=24)
+    messages: List[ChatMessage] = Field(default_factory=list, max_length=24)
+    session_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
+    asr_confidence: Optional[float] = Field(default=None, ge=0.0, le=1.0)
 
 
 class ChatResponse(BaseModel):
     reply: str
+    end_call: bool = False
+    session_id: Optional[str] = None
+    stage: Optional[str] = None
+    missing_fields: List[str] = Field(default_factory=list)
+    collection_complete: bool = False
+    pan_attempts: int = 0
+    pan_step: Optional[str] = None
+    pan_prefix_letters: Optional[str] = None
+    pan_fallback_required: bool = False
+    pan_warnings: List[str] = Field(default_factory=list)
+    asr_confidence: Optional[float] = None
+
+
+class PanSubmitRequest(BaseModel):
+    pan_number: str = Field(min_length=1, max_length=32)
+    source: Literal["magic_link", "dtmf"] = "magic_link"
 
 
 class SpeechRequest(BaseModel):
@@ -49,6 +68,7 @@ class SpeechRequest(BaseModel):
 
 class TranscriptionResponse(BaseModel):
     text: str
+    confidence: Optional[float] = None
 
 
 def create_app(settings: Settings = None) -> FastAPI:
@@ -62,10 +82,15 @@ def create_app(settings: Settings = None) -> FastAPI:
             api_version=active_settings.azure_openai_api_version,
         )
 
+    conversation_manager: Optional[ConversationManager] = None
+    if azure_client and active_settings.azure_openai_deployment:
+        conversation_manager = ConversationManager(
+            client=azure_client,
+            deployment=active_settings.azure_openai_deployment,
+        )
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        global tts_manager
-
         active_settings.validate()
         logger.info("Azure OpenAI voice assistant API starting")
         try:
@@ -74,6 +99,8 @@ def create_app(settings: Settings = None) -> FastAPI:
             yield
         finally:
             await shutdown_tts()
+            if conversation_manager:
+                await conversation_manager.close()
             if azure_client:
                 await azure_client.close()
             logger.info("Azure OpenAI voice assistant API stopped")
@@ -88,7 +115,7 @@ def create_app(settings: Settings = None) -> FastAPI:
         CORSMiddleware,
         allow_origins=list(active_settings.allowed_origins),
         allow_credentials=False,
-        allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Content-Type"],
     )
 
@@ -99,11 +126,12 @@ def create_app(settings: Settings = None) -> FastAPI:
         speak_task: asyncio.Task | None = None
         active_response_id: int | None = None
         next_response_id = 0
+        chunk_queue: asyncio.Queue[str | None] | None = None
 
-        async def speak_safely(text: str, response_id: int) -> None:
+        async def speak_safely(text: str, response_id: int, send_done: bool = True) -> None:
             assert tts_session is not None
             try:
-                await tts_session.speak(text, websocket, response_id)
+                await tts_session.speak(text, websocket, response_id, send_done=send_done)
             except asyncio.CancelledError:
                 return
             except WebSocketDisconnect:
@@ -125,7 +153,7 @@ def create_app(settings: Settings = None) -> FastAPI:
             *,
             notify_client: bool = True,
         ) -> int:
-            nonlocal speak_task, active_response_id
+            nonlocal speak_task, active_response_id, chunk_queue
             response_id = active_response_id
             if (speak_task is None or speak_task.done()) and response_id is None:
                 return 0
@@ -156,6 +184,7 @@ def create_app(settings: Settings = None) -> FastAPI:
                     await asyncio.gather(speak_task, return_exceptions=True)
                 speak_task = None
                 active_response_id = None
+                chunk_queue = None
 
             cancellation_ms = (time.monotonic() - interrupt_started) * 1000
             logger.info(
@@ -179,6 +208,37 @@ def create_app(settings: Settings = None) -> FastAPI:
                 except WebSocketDisconnect:
                     pass
             return discarded_chunks
+
+        async def speak_stream_worker(queue: asyncio.Queue[str | None], response_id: int) -> None:
+            assert tts_session is not None
+            try:
+                while True:
+                    chunk_text = await queue.get()
+                    if chunk_text is None:
+                        if active_response_id == response_id:
+                            await websocket.send_json({"type": "done", "generation": response_id})
+                        return
+                    if chunk_text.strip():
+                        await tts_session.speak(
+                            chunk_text,
+                            websocket,
+                            response_id,
+                            send_done=False,
+                        )
+            except asyncio.CancelledError:
+                return
+            except WebSocketDisconnect:
+                return
+            except Exception as error:
+                logger.error("TTS streamed chunk synthesis failed: {}", type(error).__name__)
+                try:
+                    await websocket.send_json({
+                        "type": "error",
+                        "generation": response_id,
+                        "message": "Assistant speech could not be generated. Please try again.",
+                    })
+                except Exception:
+                    return
 
         try:
             tts_session = StreamingAzureTTS(active_settings)
@@ -222,9 +282,46 @@ def create_app(settings: Settings = None) -> FastAPI:
                         })
                         continue
                     active_response_id = response_id
-                    speak_task = asyncio.create_task(
-                        speak_safely(str(data.get("text", "")), response_id)
-                    )
+                    send_done = data.get("send_done", True)
+                    if isinstance(data.get("text"), list):
+                        chunk_queue = asyncio.Queue()
+                        speak_task = asyncio.create_task(speak_stream_worker(chunk_queue, response_id))
+                        for chunk in data["text"]:
+                            await chunk_queue.put(chunk)
+                        await chunk_queue.put(None)
+                    else:
+                        speak_task = asyncio.create_task(
+                            speak_safely(str(data.get("text", "")), response_id, bool(send_done))
+                        )
+
+                if command == "speak_chunk":
+                    response_id = data.get("generation")
+                    if (
+                        isinstance(response_id, bool)
+                        or not isinstance(response_id, int)
+                        or not 0 <= response_id <= 0xFFFFFFFF
+                    ):
+                        await websocket.send_json({
+                            "type": "error",
+                            "message": "Invalid TTS response generation.",
+                        })
+                        continue
+                    if active_response_id != response_id or chunk_queue is None or (speak_task and speak_task.done()):
+                        if speak_task and not speak_task.done():
+                            await stop_speech()
+                        active_response_id = response_id
+                        chunk_queue = asyncio.Queue()
+                        speak_task = asyncio.create_task(
+                            speak_stream_worker(chunk_queue, response_id)
+                        )
+                    await chunk_queue.put(str(data.get("text", "")))
+                    continue
+
+                if command == "end_stream":
+                    response_id = data.get("generation")
+                    if chunk_queue is not None and active_response_id == response_id:
+                        await chunk_queue.put(None)
+                    continue
 
         except WebSocketDisconnect:
             logger.debug("TTS WebSocket client disconnected")
@@ -276,73 +373,138 @@ def create_app(settings: Settings = None) -> FastAPI:
 
     @app.post("/api/chat", response_model=ChatResponse, tags=["voice"])
     async def chat(request: ChatRequest) -> ChatResponse:
-        if azure_client is None:
+        if azure_client is None or conversation_manager is None:
             raise HTTPException(status_code=503, detail="Azure OpenAI is not configured")
         if request.messages and request.messages[-1].role != "user":
-            raise HTTPException(status_code=400, detail="The last conversation message must be from the user")
-        try:
-        #Below is RAG 
-            if request.messages:
-                question = request.messages[-1].content
-                category, search_query = await classify_customer_message(
-                    azure_client,
-                    active_settings.azure_openai_deployment,
-                    question,
-                )
-                if category=="PERSONAL_LOAN_QUERY":
-                    answer = await answer_question(
-                        azure_client,
-                        active_settings.azure_openai_deployment,
-                        question,
-                        search_query,
-                    )
-                    if answer is None:
-                        return ChatResponse(
-                                reply=(
-                                    "Mujhe maaf kijiye, mujhe is sawaal ka turant jawab nahi pata. Kya aap chahenge ki main team se aapki eligibility aur available options ke baare mein jaankari dilwa doon?"
-                                ),
-                            
-                                end_call=False,
-                            )
-    
-                    return ChatResponse(
-                        reply=answer,
-                        end_call=False,
-                    )
-
-            
-
-            result = await azure_client.chat.completions.create(
-                model=active_settings.azure_openai_deployment,
-                messages=[
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    *[message.model_dump() for message in request.messages],
-                ],
-                temperature=0.3,
-                max_tokens=120,
+            raise HTTPException(
+                status_code=400,
+                detail="The last conversation message must be from the user",
             )
-            reply = result.choices[0].message.content
-            if not reply:
-                raise HTTPException(status_code=502, detail="Azure OpenAI returned an empty reply")
+        try:
+            latest_user_message = request.messages[-1].content if request.messages else ""
+            prior_messages = (
+                [m.model_dump() for m in request.messages[:-1]]
+                if len(request.messages) > 1
+                else None
+            )
+            turn = await conversation_manager.process_turn(
+                session_id=request.session_id,
+                user_message=latest_user_message,
+                prior_messages=prior_messages,
+                asr_confidence=request.asr_confidence,
+            )
             return ChatResponse(
-                reply=reply
+                reply=turn.reply,
+                end_call=turn.end_call,
+                session_id=turn.session_id,
+                stage=turn.stage,
+                missing_fields=turn.missing_fields,
+                collection_complete=turn.collection_complete,
+                pan_attempts=turn.pan_attempts,
+                pan_step=turn.pan_step,
+                pan_prefix_letters=turn.pan_prefix_letters,
+                pan_fallback_required=turn.pan_fallback_required,
+                pan_warnings=turn.pan_warnings,
+                asr_confidence=turn.asr_confidence,
             )
         except HTTPException:
             raise
         except Exception as error:
             status_code = getattr(error, "status_code", None)
             logger.exception(
-                "Azure OpenAI chat request failed ({}; HTTP {})",
+                "LangGraph chat turn failed ({}; HTTP {})",
                 type(error).__name__,
                 status_code or "unknown",
             )
             if status_code in (401, 403):
-                detail = f"Azure OpenAI rejected the credential (HTTP {status_code}); verify the Azure key and resource endpoint."
+                detail = (
+                    f"Azure OpenAI rejected the credential (HTTP {status_code}); "
+                    "verify the Azure key and resource endpoint."
+                )
             elif status_code == 404:
                 detail = "Azure OpenAI deployment was not found; check AZURE_OPENAI_DEPLOYMENT."
             else:
-                detail = "Azure OpenAI chat request failed; check the backend log for the provider error."
+                detail = (
+                    "Azure OpenAI chat request failed; "
+                    "check the backend log for the provider error."
+                )
             raise HTTPException(status_code=502, detail=detail) from None
+
+    @app.post("/api/chat/stream", tags=["voice"])
+    async def chat_stream(request: ChatRequest) -> StreamingResponse:
+        """Stream LangGraph tokens and ready-to-speak sentences as Server-Sent Events."""
+        if azure_client is None or conversation_manager is None:
+            raise HTTPException(status_code=503, detail="Azure OpenAI is not configured")
+        if request.messages and request.messages[-1].role != "user":
+            raise HTTPException(
+                status_code=400,
+                detail="The last conversation message must be from the user",
+            )
+
+        latest_user_message = request.messages[-1].content if request.messages else ""
+        prior_messages = (
+            [m.model_dump() for m in request.messages[:-1]]
+            if len(request.messages) > 1
+            else None
+        )
+
+        async def event_generator():
+            try:
+                async for event in conversation_manager.process_turn_stream(
+                    session_id=request.session_id,
+                    user_message=latest_user_message,
+                    prior_messages=prior_messages,
+                    asr_confidence=request.asr_confidence,
+                ):
+                    yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+            except asyncio.CancelledError:
+                return
+            except Exception as error:
+                logger.exception("Streaming chat turn failed: {}", type(error).__name__)
+                yield f"data: {json.dumps({'type': 'error', 'message': 'Azure OpenAI chat request failed.'})}\n\n"
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.delete("/api/session/{session_id}", status_code=204, tags=["voice"])
+    async def delete_session(session_id: str) -> Response:
+        """Clear in-memory LangGraph state when a browser call disconnects."""
+        if conversation_manager is not None:
+            await conversation_manager.clear_session(session_id)
+        return Response(status_code=204)
+
+    @app.post("/api/session/{session_id}/pan-submit", response_model=ChatResponse, tags=["voice"])
+    async def submit_pan_fallback(session_id: str, request: PanSubmitRequest) -> ChatResponse:
+        """Omnichannel webhook (WhatsApp/SMS magic link or keypad) to submit PAN mid-call."""
+        if conversation_manager is None:
+            raise HTTPException(status_code=503, detail="Conversation service is not configured")
+        try:
+            turn = await conversation_manager.submit_pan_out_of_band(
+                session_id=session_id,
+                pan_number=request.pan_number,
+                source=request.source,
+            )
+            return ChatResponse(
+                reply=turn.reply,
+                end_call=turn.end_call,
+                session_id=turn.session_id,
+                stage=turn.stage,
+                missing_fields=turn.missing_fields,
+                collection_complete=turn.collection_complete,
+                pan_attempts=turn.pan_attempts,
+                pan_step=turn.pan_step,
+                pan_prefix_letters=turn.pan_prefix_letters,
+                pan_fallback_required=turn.pan_fallback_required,
+                pan_warnings=turn.pan_warnings,
+                asr_confidence=turn.asr_confidence,
+            )
+        except KeyError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from None
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from None
 
     @app.post("/api/speech", tags=["voice"])
     async def speech(request: SpeechRequest) -> Response:
@@ -385,6 +547,9 @@ def create_app(settings: Settings = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="Audio must contain complete 16-bit PCM samples")
 
         try:
+            if transcribe_azure_speech is speech_module.transcribe_azure_speech:
+                detailed = await transcribe_azure_speech_detailed(bytes(audio), active_settings)
+                return TranscriptionResponse(text=detailed.text, confidence=detailed.confidence)
             text = await transcribe_azure_speech(bytes(audio), active_settings)
             return TranscriptionResponse(text=text)
         except Exception as error:
@@ -403,6 +568,7 @@ def create_app(settings: Settings = None) -> FastAPI:
         event_task: asyncio.Task | None = None
         transcription_tasks: set[asyncio.Task] = set()
         send_lock = asyncio.Lock()
+        stt_mode = "general"
 
         async def send_event(payload: dict) -> None:
             async with send_lock:
@@ -410,9 +576,20 @@ def create_app(settings: Settings = None) -> FastAPI:
 
         async def transcribe_utterance(audio: bytes) -> None:
             try:
-                text = await transcribe_azure_speech(audio, active_settings)
+                confidence: float | None = None
+                if transcribe_azure_speech is speech_module.transcribe_azure_speech:
+                    detailed = await transcribe_azure_speech_detailed(
+                        audio, active_settings, mode=stt_mode
+                    )
+                    text = detailed.text
+                    confidence = detailed.confidence
+                else:
+                    text = await transcribe_azure_speech(audio, active_settings)
                 if text:
-                    await send_event({"type": "transcript", "text": text})
+                    payload: dict = {"type": "transcript", "text": text}
+                    if confidence is not None:
+                        payload["confidence"] = confidence
+                    await send_event(payload)
             except WebSocketDisconnect:
                 raise
             except Exception as error:
@@ -480,6 +657,13 @@ def create_app(settings: Settings = None) -> FastAPI:
 
                     if command.get("type") == "assistant_speaking":
                         session.set_assistant_speaking(bool(command.get("speaking")))
+                    elif command.get("type") == "stt_mode":
+                        requested_mode = command.get("mode")
+                        if requested_mode in ("general", "pan"):
+                            stt_mode = requested_mode
+                            if session and hasattr(session, "set_stt_mode"):
+                                session.set_stt_mode(stt_mode)
+                            logger.info("[VOICE] Switched STT mode to '{}'", stt_mode)
                     elif command.get("type") == "end_session":
                         break
         except WebSocketDisconnect:
@@ -518,6 +702,7 @@ def create_app(settings: Settings = None) -> FastAPI:
         app.mount("/", StaticFiles(directory=str(frontend_dist), html=True), name="frontend")
 
     app.state.settings = active_settings
+    app.state.conversation_manager = conversation_manager
     return app
 
 

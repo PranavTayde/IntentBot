@@ -1,9 +1,13 @@
-"""Azure Speech text-to-speech through Pipecat's official service."""
+"""Azure Speech STT/TTS and Pipecat real-time voice pipelines."""
 
 import asyncio
 import io
+import json
 import time
 import wave
+from dataclasses import dataclass, fields as dataclass_fields, is_dataclass
+from typing import Optional
+from xml.sax.saxutils import escape as xml_escape
 
 import numpy as np
 from loguru import logger
@@ -17,9 +21,9 @@ from pipecat.frames.frames import (
     Frame,
     InputAudioRawFrame,
     InterruptionFrame,
-    TTSStoppedFrame,
     TTSAudioRawFrame,
     TTSSpeakFrame,
+    TTSStoppedFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
@@ -33,6 +37,81 @@ from pipecat.transcriptions.language import Language
 
 from app.config import Settings
 
+try:
+    from pyrnnoise import RNNoise as _PyRNNoise
+    import soxr as _soxr
+except ImportError:
+    _PyRNNoise = None
+    _soxr = None
+
+DEFAULT_TTS_RATE = "+14%"
+
+
+@dataclass(frozen=True)
+class TranscriptionResult:
+    """Speech recognition output including Azure NBest confidence score (0.0–1.0)."""
+
+    text: str
+    confidence: Optional[float] = None
+    lexical: Optional[str] = None
+
+
+PAN_PHRASE_HINTS: tuple[str, ...] = (
+    # Single letters + Indian phonetic anchor words
+    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
+    "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+    "A for Apple", "B for Bombay", "C for Calcutta", "C for Chennai",
+    "D for Delhi", "E for Elephant", "F for Fan", "G for Goa",
+    "H for Hyderabad", "I for India", "J for Jaipur", "K for Kolkata",
+    "L for Lucknow", "M for Mumbai", "N for Nagpur", "O for Orange",
+    "P for Pune", "Q for Queen", "R for Rajasthan", "S for Surat",
+    "T for Tiger", "U for Umbrella", "V for Vijay", "W for Watch",
+    "X for X-ray", "Y for Yellow", "Z for Zebra",
+    "PAN", "PAN number", "PIN code",
+)
+
+
+def _is_dragon_hd_voice(voice_name: str) -> bool:
+    """DragonHD voices predict natural prosody automatically and reject <prosody> tags."""
+    return "dragonhd" in (voice_name or "").casefold()
+
+
+def _resolve_tts_language(voice_name: str) -> Language:
+    """Match Pipecat's Language enum to the voice locale prefix (e.g., en-IN vs hi-IN)."""
+    lowered = (voice_name or "").casefold()
+    if lowered.startswith("en-in"):
+        return Language.EN_IN
+    if lowered.startswith("en-us"):
+        return Language.EN_US
+    return Language.HI_IN
+
+
+def _build_azure_tts_settings(settings: Settings) -> AzureTTSService.Settings:
+    """Configure Azure TTS cleanly for both DragonHD and standard Neural voices."""
+    kwargs = {
+        "voice": settings.azure_speech_voice,
+        "language": _resolve_tts_language(settings.azure_speech_voice),
+    }
+    if not _is_dragon_hd_voice(settings.azure_speech_voice) and is_dataclass(AzureTTSService.Settings):
+        supported = {f.name for f in dataclass_fields(AzureTTSService.Settings)}
+        if "rate" in supported:
+            kwargs["rate"] = DEFAULT_TTS_RATE
+        elif "prosody_rate" in supported:
+            kwargs["prosody_rate"] = DEFAULT_TTS_RATE
+    return AzureTTSService.Settings(**kwargs)
+
+
+def _build_fast_ssml(text: str, settings: Settings) -> str:
+    escaped = xml_escape(text.strip())
+    return (
+        '<speak version="1.0" xml:lang="hi-IN">'
+        f'<voice name="{settings.azure_speech_voice}">'
+        f'<prosody rate="{DEFAULT_TTS_RATE}">{escaped}</prosody>'
+        "</voice></speak>"
+    )
+
+
 class AudioCollector(FrameProcessor):
     """Collect generated PCM frames from the Pipecat TTS pipeline."""
 
@@ -40,18 +119,27 @@ class AudioCollector(FrameProcessor):
         super().__init__(name="AzureSpeechAudioCollector")
         self.audio = bytearray()
         self.errors: list[str] = []
+        self.finished = asyncio.Event()
+
+    def reset(self) -> None:
+        self.audio.clear()
+        self.errors.clear()
+        self.finished.clear()
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
         if direction == FrameDirection.DOWNSTREAM:
             if isinstance(frame, TTSAudioRawFrame):
                 self.audio.extend(frame.audio)
+            elif isinstance(frame, TTSStoppedFrame):
+                self.finished.set()
             elif isinstance(frame, ErrorFrame):
                 self.errors.append(frame.error)
+                self.finished.set()
         await self.push_frame(frame, direction)
 
-class PersistentAzureTTS:
 
+class PersistentAzureTTS:
     def __init__(self, settings: Settings):
         self.settings = settings
 
@@ -70,14 +158,10 @@ class PersistentAzureTTS:
 
     async def start(self):
         """Initialize and start the pipeline once."""
-
         self.tts = AzureTTSService(
             api_key=self.settings.azure_speech_key,
             region=self.settings.azure_speech_region,
-            settings=AzureTTSService.Settings(
-                voice=self.settings.azure_speech_voice,
-                language=Language.HI_IN,
-            ),
+            settings=_build_azure_tts_settings(self.settings),
         )
 
         self.collector = AudioCollector()
@@ -125,12 +209,10 @@ class PersistentAzureTTS:
 
     async def synthesize(self, text: str) -> bytes:
         """Generate speech using the existing pipeline."""
-
         if self.closed or self.failed:
             raise RuntimeError("Persistent TTS pipeline is unavailable")
 
         async with self.lock:
-
             self.collector.reset()
 
             try:
@@ -144,24 +226,17 @@ class PersistentAzureTTS:
                 )
 
                 if self.collector.errors:
-                    raise RuntimeError(
-                        self.collector.errors[0]
-                    )
+                    raise RuntimeError(self.collector.errors[0])
 
                 if not self.collector.audio:
-                    raise RuntimeError(
-                        "Azure TTS returned no audio frames"
-                    )
+                    raise RuntimeError("Azure TTS returned no audio frames")
 
                 wav_buffer = io.BytesIO()
-
                 with wave.open(wav_buffer, "wb") as audio_file:
                     audio_file.setnchannels(1)
                     audio_file.setsampwidth(2)
                     audio_file.setframerate(24000)
-                    audio_file.writeframes(
-                        bytes(self.collector.audio)
-                    )
+                    audio_file.writeframes(bytes(self.collector.audio))
 
                 return wav_buffer.getvalue()
 
@@ -172,7 +247,6 @@ class PersistentAzureTTS:
 
     async def close(self):
         """Stop the persistent pipeline during application shutdown."""
-
         if self.closed:
             return
 
@@ -199,18 +273,68 @@ class PersistentAzureTTS:
         print("[TTS] Persistent pipeline stopped")
 
 
-async def transcribe_azure_speech(
+async def transcribe_azure_speech_detailed(
     audio: bytes,
     settings: Settings,
-) -> str:
+    *,
+    mode: str = "general",
+) -> TranscriptionResult:
+    """Transcribe PCM audio and return text + Azure ASR confidence score."""
     audio = trim_silence(audio)
     if not audio or len(audio) % 2:
         raise ValueError("Audio must contain non-empty, 16-bit PCM samples")
 
-    return await asyncio.to_thread(_recognize_azure_speech, audio, settings)
+    return await asyncio.to_thread(
+        _recognize_azure_speech_detailed,
+        audio,
+        settings,
+        mode,
+    )
 
 
-def _recognize_azure_speech(audio: bytes, settings: Settings) -> str:
+async def transcribe_azure_speech(
+    audio: bytes,
+    settings: Settings,
+) -> str:
+    """Backward-compatible wrapper returning only the recognized text."""
+    result = await transcribe_azure_speech_detailed(
+        audio,
+        settings,
+        mode="general",
+    )
+    return result.text
+
+
+def _extract_asr_confidence(result) -> tuple[Optional[float], Optional[str]]:
+    """Parse NBest[0] Confidence and Lexical text from Azure Detailed JSON."""
+    raw_json = getattr(result, "json", None)
+    if not raw_json:
+        props = getattr(result, "properties", None)
+        if props is not None and hasattr(speechsdk, "PropertyId"):
+            raw_json = props.get_property(
+                speechsdk.PropertyId.SpeechServiceResponse_JsonResult
+            )
+    if not raw_json or not isinstance(raw_json, str):
+        return None, None
+    try:
+        payload = json.loads(raw_json)
+        nbest = payload.get("NBest")
+        if isinstance(nbest, list) and nbest:
+            top = nbest[0]
+            conf = top.get("Confidence")
+            confidence = round(float(conf), 4) if isinstance(conf, (int, float)) else None
+            lexical = top.get("Lexical") if isinstance(top.get("Lexical"), str) else None
+            return confidence, lexical
+    except (ValueError, TypeError, KeyError):
+        return None, None
+    return None, None
+
+
+def _recognize_azure_speech_detailed(
+    audio: bytes,
+    settings: Settings,
+    mode: str = "general",
+) -> TranscriptionResult:
     if settings.azure_speech_endpoint:
         speech_config = speechsdk.SpeechConfig(
             subscription=settings.azure_speech_key,
@@ -221,7 +345,14 @@ def _recognize_azure_speech(audio: bytes, settings: Settings) -> str:
             subscription=settings.azure_speech_key,
             region=settings.azure_speech_region,
         )
-    speech_config.speech_recognition_language = Language.HI_IN.value
+
+    # Use en-IN during PAN capture so spelled-out English letters & anchor words
+    # transcribe directly in Latin script; keep hi-IN for general Hinglish turns.
+    speech_config.speech_recognition_language = (
+        "en-IN" if mode == "pan" else Language.HI_IN.value
+    )
+    if hasattr(speechsdk, "OutputFormat"):
+        speech_config.output_format = speechsdk.OutputFormat.Detailed
 
     stream_format = speechsdk.audio.AudioStreamFormat(
         samples_per_second=16000,
@@ -236,6 +367,16 @@ def _recognize_azure_speech(audio: bytes, settings: Settings) -> str:
         speech_config=speech_config,
         audio_config=audio_config,
     )
+
+    # Apply Azure PhraseListGrammar adaptation during PAN collection.
+    if mode == "pan" and hasattr(speechsdk, "PhraseListGrammar"):
+        try:
+            phrase_list = speechsdk.PhraseListGrammar.from_recognizer(recognizer)
+            for phrase in PAN_PHRASE_HINTS:
+                phrase_list.addPhrase(phrase)
+        except Exception as error:
+            logger.debug("PhraseListGrammar setup skipped: {}", type(error).__name__)
+
     recognition = recognizer.recognize_once_async()
     try:
         audio_stream.write(audio)
@@ -244,15 +385,25 @@ def _recognize_azure_speech(audio: bytes, settings: Settings) -> str:
     result = recognition.get()
 
     if result.reason == speechsdk.ResultReason.RecognizedSpeech:
-        return result.text.strip()
+        confidence, lexical = _extract_asr_confidence(result)
+        return TranscriptionResult(
+            text=result.text.strip(),
+            confidence=confidence,
+            lexical=lexical,
+        )
     if result.reason == speechsdk.ResultReason.NoMatch:
         logger.warning("Azure Speech did not recognize speech in the submitted audio")
-        return ""
+        return TranscriptionResult(text="", confidence=0.0)
     if result.reason == speechsdk.ResultReason.Canceled:
         details = result.cancellation_details
         message = details.error_details or str(details.reason)
         raise RuntimeError(f"Azure Speech STT recognition canceled: {message}")
     raise RuntimeError(f"Unexpected Azure Speech STT result: {result.reason}")
+
+
+def _recognize_azure_speech(audio: bytes, settings: Settings) -> str:
+    """Backward-compatible helper returning only recognized text."""
+    return _recognize_azure_speech_detailed(audio, settings, mode="general").text
 
 
 async def synthesize_azure_speech(text: str, settings: Settings) -> bytes:
@@ -314,10 +465,7 @@ async def _synthesize_with_pipecat(text: str, settings: Settings) -> bytes:
     tts = AzureTTSService(
         api_key=settings.azure_speech_key,
         region=settings.azure_speech_region,
-        settings=AzureTTSService.Settings(
-            voice=settings.azure_speech_voice,
-            language=Language.HI_IN,
-        ),
+        settings=_build_azure_tts_settings(settings),
     )
     collector = AudioCollector()
     pipeline = Pipeline([tts, collector])
@@ -372,19 +520,13 @@ def trim_silence(
     threshold: int = 400,
     padding_ms: int = 1000,
 ) -> bytes:
-    """
-    Trim leading and trailing silence from mono 16-bit PCM audio.
-    """
-
+    """Trim leading and trailing silence from mono 16-bit PCM audio."""
     samples = np.frombuffer(audio, dtype=np.int16)
 
     if len(samples) == 0:
         return audio
 
-    # Find samples above the silence threshold
     active = np.where(np.abs(samples.astype(np.int32)) > threshold)[0]
-
-    # Preserve original audio if no speech is detected
     if len(active) == 0:
         return audio
 
@@ -395,8 +537,8 @@ def trim_silence(
     end = min(len(samples), active[-1] + padding_samples + 1)
 
     trimmed = samples[start:end]
-
     return trimmed.tobytes()
+
 
 tts_manager: PersistentAzureTTS | None = None
 
@@ -444,7 +586,6 @@ class WebSocketAudioCollector(FrameProcessor):
         await super().process_frame(frame, direction)
 
         if direction == FrameDirection.DOWNSTREAM:
-
             if isinstance(frame, TTSAudioRawFrame):
                 if self.response_id is not None:
                     self.audio_queue.put_nowait((self.response_id, frame.audio))
@@ -456,16 +597,13 @@ class WebSocketAudioCollector(FrameProcessor):
                 self.discard_pending_audio()
 
             elif isinstance(frame, ErrorFrame):
-                self.audio_queue.put_nowait(
-                    RuntimeError(str(frame.error))
-                )
+                self.audio_queue.put_nowait(RuntimeError(str(frame.error)))
                 self.audio_queue.put_nowait(None)
 
         await self.push_frame(frame, direction)
 
 
 class StreamingAzureTTS:
-
     def __init__(self, settings):
         self.settings = settings
         self.endpoint_synthesis = bool(settings.azure_speech_endpoint)
@@ -504,25 +642,18 @@ class StreamingAzureTTS:
                 handle_sigterm=False,
             )
 
-   
     def _create_tts(self):
         if not self.settings.azure_speech_region:
             raise RuntimeError(
                 "AZURE_SPEECH_REGION is required for streaming Azure TTS"
             )
 
-        tts = AzureTTSService(
+        return AzureTTSService(
             api_key=self.settings.azure_speech_key,
             region=self.settings.azure_speech_region,
-            settings=AzureTTSService.Settings(
-                voice=self.settings.azure_speech_voice,
-                language=Language.HI_IN,
-            ),
+            settings=_build_azure_tts_settings(self.settings),
             sample_rate=24000,
         )
-
-        return tts
-
 
     async def start(self):
         if self.endpoint_synthesis:
@@ -572,8 +703,14 @@ class StreamingAzureTTS:
     def _generation_is_active(self, generation: int) -> bool:
         return not self.closed and not self.cancelled and generation == self.generation
 
-    async def speak(self, text, websocket, response_id: int | None = None):
-
+    async def speak(
+        self,
+        text,
+        websocket,
+        response_id: int | None = None,
+        *,
+        send_done: bool = True,
+    ):
         if not text or not text.strip():
             return
 
@@ -592,8 +729,59 @@ class StreamingAzureTTS:
                 try:
                     synthesizer = _create_endpoint_pcm_synthesizer(self.settings)
                     self.endpoint_synthesizer = synthesizer
-                    result = synthesizer.speak_text_async(text.strip())
-                    result = await asyncio.to_thread(result.get)
+                    loop = asyncio.get_running_loop()
+                    stream_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+                    streamed_live = False
+
+                    is_real_synthesizer = (
+                        isinstance(getattr(speechsdk, "SpeechSynthesizer", None), type)
+                        and isinstance(synthesizer, speechsdk.SpeechSynthesizer)
+                    )
+
+                    # Stream audio chunks as Azure synthesizes them (real-time TTFB).
+                    if is_real_synthesizer and hasattr(synthesizer, "synthesizing"):
+                        def _on_synthesizing(evt) -> None:
+                            nonlocal streamed_live
+                            chunk_bytes = getattr(getattr(evt, "result", None), "audio_data", b"")
+                            if chunk_bytes:
+                                streamed_live = True
+                                loop.call_soon_threadsafe(stream_queue.put_nowait, bytes(chunk_bytes))
+
+                        synthesizer.synthesizing.connect(_on_synthesizing)
+
+                    # DragonHD voices reject <prosody>; send plain text for HD, SSML rate for standard Neural.
+                    clean_text = text.strip()
+                    if (
+                        is_real_synthesizer
+                        and not _is_dragon_hd_voice(self.settings.azure_speech_voice)
+                        and hasattr(synthesizer, "speak_ssml_async")
+                    ):
+                        future = synthesizer.speak_ssml_async(_build_fast_ssml(clean_text, self.settings))
+                    else:
+                        future = synthesizer.speak_text_async(clean_text)
+
+                    def _wait_synthesis():
+                        try:
+                            return future.get()
+                        finally:
+                            loop.call_soon_threadsafe(stream_queue.put_nowait, None)
+
+                    synth_task = asyncio.create_task(asyncio.to_thread(_wait_synthesis))
+
+                    while True:
+                        chunk = await stream_queue.get()
+                        if chunk is None:
+                            break
+                        if not self._generation_is_active(generation):
+                            return
+                        for offset in range(0, len(chunk), 8188):
+                            if not self._generation_is_active(generation):
+                                return
+                            await websocket.send_bytes(
+                                response_id.to_bytes(4, "big") + chunk[offset:offset + 8188]
+                            )
+
+                    result = await synth_task
                     if not self._generation_is_active(generation):
                         return
                     if result.reason != speechsdk.ResultReason.SynthesizingAudioCompleted:
@@ -601,13 +789,18 @@ class StreamingAzureTTS:
                         raise RuntimeError(
                             f"Azure Speech TTS synthesis failed: {details or 'request canceled'}"
                         )
-                    audio = result.audio_data
-                    for offset in range(0, len(audio), 8188):
-                        if not self._generation_is_active(generation):
-                            return
-                        chunk = audio[offset:offset + 8188]
-                        await websocket.send_bytes(response_id.to_bytes(4, "big") + chunk)
-                    if self._generation_is_active(generation):
+
+                    # Fallback for mocked synthesizers that don't emit live `synthesizing` events.
+                    if not streamed_live:
+                        audio = result.audio_data
+                        for offset in range(0, len(audio), 8188):
+                            if not self._generation_is_active(generation):
+                                return
+                            await websocket.send_bytes(
+                                response_id.to_bytes(4, "big") + audio[offset:offset + 8188]
+                            )
+
+                    if send_done and self._generation_is_active(generation):
                         await websocket.send_json({"type": "done", "generation": response_id})
                 except asyncio.CancelledError:
                     return
@@ -626,6 +819,7 @@ class StreamingAzureTTS:
                         self.active_response_id = None
                 return
 
+            # Pipecat region-based streaming TTS path
             self.collector.start_response(response_id)
             audio_queue = self.collector.audio_queue
             self.synthesis_active = True
@@ -641,12 +835,10 @@ class StreamingAzureTTS:
 
                     item = await asyncio.wait_for(audio_queue.get(), timeout=30)
 
-                    # TTS response completed.
                     if item is None:
                         self.synthesis_active = False
                         break
 
-                    # Propagate TTS errors.
                     if isinstance(item, Exception):
                         raise item
 
@@ -657,10 +849,9 @@ class StreamingAzureTTS:
                     if not self._generation_is_active(generation):
                         return
 
-                    # Send raw PCM audio immediately.
                     await websocket.send_bytes(response_id.to_bytes(4, "big") + audio)
 
-                if self._generation_is_active(generation):
+                if send_done and self._generation_is_active(generation):
                     await websocket.send_json({"type": "done", "generation": response_id})
 
             except asyncio.CancelledError:
@@ -683,7 +874,6 @@ class StreamingAzureTTS:
                     self.active_response_id = None
 
     async def close(self):
-
         self.closed = True
         self.cancelled = True
         self.generation += 1
@@ -697,7 +887,6 @@ class StreamingAzureTTS:
                 logger.debug("Endpoint TTS close returned {}", type(error).__name__)
 
         if self.task and self.runner_task and not self.runner_task.done():
-
             await self.task.cancel(
                 reason="WebSocket disconnected"
             )
@@ -715,12 +904,116 @@ class StreamingAzureTTS:
                 )
 
 
-class VoiceActivityCollector(FrameProcessor):
-    """Collect utterances and emit Pipecat VAD/interruption events."""
+class RNNoiseProcessor(FrameProcessor):
+    """Real-time RNNoise neural denoiser (48 kHz internal) placed ahead of Silero VAD."""
 
-    PRE_ROLL_BYTES = int(16000 * 2 * 0.25)
+    FRAME_SAMPLES_48K = 480  # 10 ms at 48 kHz (required by RNNoise)
+
+    def __init__(
+        self,
+        sample_rate: int = 16000,
+        vad_threshold: float = 0.65,
+        grace_frames: int = 20,
+    ) -> None:
+        super().__init__(name="RNNoiseProcessor")
+        self.sample_rate = sample_rate
+        self.vad_threshold = vad_threshold
+        self.grace_frames = grace_frames
+        self._grace_remaining = 0
+        self._buf_48k = np.empty(0, dtype=np.int16)
+        self.enabled = False
+
+        if _PyRNNoise is not None and _soxr is not None:
+            try:
+                self._rnnoise = _PyRNNoise(sample_rate=48000)
+                self._up = _soxr.ResampleStream(sample_rate, 48000, 1, dtype="int16")
+                self._down = _soxr.ResampleStream(48000, sample_rate, 1, dtype="int16")
+                self.enabled = True
+                logger.info("RNNoiseProcessor enabled ({} Hz <-> 48000 Hz)", sample_rate)
+            except Exception as exc:
+                logger.warning("RNNoiseProcessor unavailable ({}); passing audio through", exc)
+
+    def _denoise_pcm(self, pcm: bytes) -> bytes:
+        samples_in = np.frombuffer(pcm, dtype=np.int16)
+        if samples_in.size == 0:
+            return pcm
+
+        samples_48k = self._up.resample_chunk(samples_in)
+        if samples_48k.size == 0:
+            return b""
+
+        self._buf_48k = np.concatenate((self._buf_48k, samples_48k))
+        n_full = (self._buf_48k.size // self.FRAME_SAMPLES_48K) * self.FRAME_SAMPLES_48K
+        if n_full == 0:
+            return b""
+
+        to_process = self._buf_48k[:n_full]
+        self._buf_48k = self._buf_48k[n_full:]
+
+        cleaned_frames: list[np.ndarray] = []
+        for speech_prob, denoised in self._rnnoise.denoise_chunk(to_process.reshape(1, -1)):
+            frame = denoised.squeeze()
+            if not np.issubdtype(frame.dtype, np.integer):
+                frame = np.clip(frame * 32768.0, -32768, 32767).astype(np.int16)
+            else:
+                frame = frame.astype(np.int16, copy=False)
+
+            prob = (
+                float(speech_prob[0])
+                if isinstance(speech_prob, (list, tuple, np.ndarray))
+                else float(speech_prob)
+            )
+            if prob >= self.vad_threshold:
+                self._grace_remaining = self.grace_frames
+                cleaned_frames.append(frame)
+            elif self._grace_remaining > 0:
+                self._grace_remaining -= 1
+                cleaned_frames.append(frame)
+            else:
+                # Silence background noise so Silero VAD is less likely to trigger on it.
+                cleaned_frames.append(np.zeros_like(frame))
+
+        if not cleaned_frames:
+            return b""
+
+        clean_48k = np.concatenate(cleaned_frames)
+        clean_out = self._down.resample_chunk(clean_48k)
+        return clean_out.astype(np.int16, copy=False).tobytes()
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        if (
+            direction == FrameDirection.DOWNSTREAM
+            and isinstance(frame, InputAudioRawFrame)
+            and self.enabled
+        ):
+            try:
+                clean_pcm = self._denoise_pcm(frame.audio)
+            except Exception as exc:
+                logger.warning("RNNoise processing failed ({}); passing audio through", exc)
+                self.enabled = False
+                await self.push_frame(frame, direction)
+                return
+            if clean_pcm:
+                frame = InputAudioRawFrame(
+                    audio=clean_pcm,
+                    sample_rate=frame.sample_rate,
+                    num_channels=frame.num_channels,
+                )
+            else:
+                return
+        await self.push_frame(frame, direction)
+
+
+class VoiceActivityCollector(FrameProcessor):
+    """Collect utterances and emit noise-hardened Pipecat VAD/interruption events."""
+
+    PRE_ROLL_BYTES = int(16000 * 2 * 0.50)
     MAX_UTTERANCE_BYTES = 16000 * 2 * 20
-    MIN_UTTERANCE_BYTES = int(16000 * 2 * 0.25)
+    MIN_UTTERANCE_BYTES = int(16000 * 2 * 0.40)
+    BARGE_IN_CONFIRM_BYTES = int(16000 * 2 * 0.30)
+    BARGE_IN_MIN_RMS = 650.0
+    UTTERANCE_MIN_RMS = 350.0
 
     def __init__(
         self,
@@ -733,8 +1026,17 @@ class VoiceActivityCollector(FrameProcessor):
         self.idle_prompt_sent = False
         self.assistant_speaking = False
         self.in_speech = False
+        self.interruption_sent = False
+        self.barge_in_buf = bytearray()
         self.pre_roll = bytearray()
         self.utterance = bytearray()
+
+    @staticmethod
+    def _rms(pcm: bytes) -> float:
+        if len(pcm) < 2:
+            return 0.0
+        samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
+        return float(np.sqrt(np.mean(samples * samples)))
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
@@ -744,6 +1046,17 @@ class VoiceActivityCollector(FrameProcessor):
                     remaining = self.MAX_UTTERANCE_BYTES - len(self.utterance)
                     if remaining > 0:
                         self.utterance.extend(frame.audio[:remaining])
+                    # Confirm sustained, energetic speech before triggering barge-in interruption.
+                    if self.assistant_speaking and not self.interruption_sent:
+                        self.barge_in_buf.extend(frame.audio)
+                        if len(self.barge_in_buf) >= self.BARGE_IN_CONFIRM_BYTES:
+                            if self._rms(bytes(self.barge_in_buf)) >= self.BARGE_IN_MIN_RMS:
+                                self.interruption_sent = True
+                                await self.events.put({
+                                    "type": "interruption",
+                                    "detected_at": time.monotonic(),
+                                })
+                            self.barge_in_buf.clear()
                 else:
                     self.pre_roll.extend(frame.audio)
                     if len(self.pre_roll) > self.PRE_ROLL_BYTES:
@@ -751,29 +1064,30 @@ class VoiceActivityCollector(FrameProcessor):
             elif isinstance(frame, VADUserStartedSpeakingFrame):
                 if not self.in_speech:
                     self.in_speech = True
+                    self.interruption_sent = False
+                    self.barge_in_buf.clear()
                     self.idle_prompt_sent = False
                     if self.activity_event:
                         self.activity_event.set()
                     self.utterance = bytearray(self.pre_roll)
                     self.pre_roll.clear()
-                    detected_at = time.monotonic()
                     await self.events.put({
                         "type": "speech_started",
-                        "detected_at": detected_at,
+                        "detected_at": time.monotonic(),
                     })
-                    if self.assistant_speaking:
-                        await self.events.put({
-                            "type": "interruption",
-                            "detected_at": detected_at,
-                        })
             elif isinstance(frame, VADUserStoppedSpeakingFrame):
                 if self.in_speech:
                     self.in_speech = False
+                    self.interruption_sent = False
+                    self.barge_in_buf.clear()
                     if self.activity_event:
                         self.activity_event.set()
                     utterance = bytes(self.utterance)
                     self.utterance.clear()
-                    if len(utterance) >= self.MIN_UTTERANCE_BYTES:
+                    if (
+                        len(utterance) >= self.MIN_UTTERANCE_BYTES
+                        and self._rms(utterance) >= self.UTTERANCE_MIN_RMS
+                    ):
                         await self.events.put({"type": "utterance", "audio": utterance})
 
         await self.push_frame(frame, direction)
@@ -789,19 +1103,23 @@ class PipecatVADSession:
         self.events: asyncio.Queue = asyncio.Queue()
         self.activity_event = asyncio.Event()
         self.collector = VoiceActivityCollector(self.events, self.activity_event)
-        self.vad_start_secs = 0.25
-        self.vad = VADProcessor(
-            vad_analyzer=SileroVADAnalyzer(
-                sample_rate=16000,
-                params=VADParams(
-                    confidence=0.7,
-                    start_secs=self.vad_start_secs,
-                    stop_secs=0.45,
-                    min_volume=0.6,
-                ),
-            )
+        self.denoiser = RNNoiseProcessor(
+            sample_rate=16000,
+            vad_threshold=0.65,
+            grace_frames=20,
         )
-        self.pipeline = Pipeline([self.vad, self.collector])
+        self.vad_start_secs = 0.25
+        self._vad_analyzer = SileroVADAnalyzer(
+            sample_rate=16000,
+            params=VADParams(
+                confidence=0.78,
+                start_secs=self.vad_start_secs,
+                stop_secs=0.35,
+                min_volume=0.65,
+            ),
+        )
+        self.vad = VADProcessor(vad_analyzer=self._vad_analyzer)
+        self.pipeline = Pipeline([self.denoiser, self.vad, self.collector])
         self.task = PipelineTask(
             self.pipeline,
             params=PipelineParams(
@@ -837,6 +1155,19 @@ class PipecatVADSession:
     def set_assistant_speaking(self, speaking: bool) -> None:
         self.collector.assistant_speaking = speaking
         self.activity_event.set()
+
+    def set_stt_mode(self, mode: str) -> None:
+        """Use 0.35s turn-end in normal chat for speed, 1.1s in PAN mode so pauses between letters aren't cut off."""
+        target_stop_secs = 1.1 if mode == "pan" else 0.35
+        if hasattr(self._vad_analyzer, "set_params"):
+            self._vad_analyzer.set_params(
+                VADParams(
+                    confidence=0.78,
+                    start_secs=self.vad_start_secs,
+                    stop_secs=target_stop_secs,
+                    min_volume=0.65,
+                )
+            )
 
     async def _monitor_idle(self) -> None:
         while not self.closed:

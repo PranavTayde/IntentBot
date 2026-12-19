@@ -34,7 +34,7 @@ def build_client() -> TestClient:
         azure_speech_key="speech-test-key",
         azure_speech_region="eastus",
         azure_openai_endpoint="https://example.openai.azure.com/",
-        azure_openai_deployment="gpt-4o-mini",
+        azure_openai_deployment="gpt-6-luna-critic",
     )
     return TestClient(create_app(settings))
 
@@ -55,7 +55,7 @@ def test_app_lifespan_skips_pipecat_tts_when_custom_endpoint_is_used(
         azure_speech_region="eastus",
         azure_speech_endpoint="https://speech-resource.cognitiveservices.azure.com",
         azure_openai_endpoint="https://example.openai.azure.com/",
-        azure_openai_deployment="gpt-4o-mini",
+        azure_openai_deployment="gpt-6-luna-critic",
     )
 
     with TestClient(create_app(settings)):
@@ -94,7 +94,7 @@ def test_azure_chat_uses_configured_deployment(monkeypatch) -> None:
         azure_speech_key="speech-test-key",
         azure_speech_region="eastus",
         azure_openai_endpoint="https://example.openai.azure.com/",
-        azure_openai_deployment="gpt-4o-mini",
+        azure_openai_deployment="gpt-6-luna-critic",
     )
     with TestClient(create_app(settings)) as client:
         response = client.post("/api/chat", json={"messages": []})
@@ -105,7 +105,7 @@ def test_azure_chat_uses_configured_deployment(monkeypatch) -> None:
         "out_of_context_count": 0,
         "end_call": False,
     }
-    assert calls[0]["model"] == "gpt-4o-mini"
+    assert calls[0]["model"] == "gpt-6-luna-critic"
     assert calls[0]["messages"][0]["role"] == "system"
 
 
@@ -134,7 +134,7 @@ def test_unsupported_questions_are_answered_three_times_then_end_call(monkeypatc
         azure_speech_key="speech-test-key",
         azure_speech_region="eastus",
         azure_openai_endpoint="https://example.openai.azure.com/",
-        azure_openai_deployment="gpt-4o-mini",
+        azure_openai_deployment="gpt-6-luna-critic",
     )
     with TestClient(create_app(settings)) as client:
         count = 0
@@ -192,7 +192,7 @@ def test_supported_customer_question_is_answered_by_rag(monkeypatch) -> None:
         azure_speech_key="speech-test-key",
         azure_speech_region="eastus",
         azure_openai_endpoint="https://example.openai.azure.com/",
-        azure_openai_deployment="gpt-4o-mini",
+        azure_openai_deployment="gpt-6-luna-critic",
     )
 
     with TestClient(create_app(settings)) as client:
@@ -239,7 +239,7 @@ def test_conversational_message_keeps_out_of_context_count(monkeypatch) -> None:
         azure_speech_key="speech-test-key",
         azure_speech_region="eastus",
         azure_openai_endpoint="https://example.openai.azure.com/",
-        azure_openai_deployment="gpt-4o-mini",
+        azure_openai_deployment="gpt-6-luna-critic",
     )
 
     with TestClient(create_app(settings)) as client:
@@ -271,7 +271,7 @@ def test_azure_chat_key_can_be_reused_from_openai_api_key_env(monkeypatch) -> No
     monkeypatch.setenv("AZURE_SPEECH_REGION", "eastus")
     monkeypatch.delenv("AZURE_OPENAI_API_KEY", raising=False)
     monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com/")
-    monkeypatch.setenv("AZURE_OPENAI_DEPLOYMENT", "gpt-4o-mini")
+    monkeypatch.setenv("AZURE_OPENAI_DEPLOYMENT", "gpt-6-luna-critic")
     monkeypatch.setenv("AZURE_OPENAI_API_VERSION", "2024-09-01-preview")
 
     settings = Settings.from_environment()
@@ -279,7 +279,7 @@ def test_azure_chat_key_can_be_reused_from_openai_api_key_env(monkeypatch) -> No
 
     assert settings.azure_openai_api_key == "one-azure-key"
     assert settings.azure_openai_endpoint == "https://example.openai.azure.com/"
-    assert settings.azure_openai_deployment == "gpt-4o-mini"
+    assert settings.azure_openai_deployment == "gpt-6-luna-critic"
     assert settings.azure_openai_api_version == "2024-09-01-preview"
 
 
@@ -288,7 +288,7 @@ def test_required_azure_speech_region_is_validated() -> None:
         openai_api_key="azure-key",
         azure_speech_key="speech-key",
         azure_openai_endpoint="https://example.openai.azure.com/",
-        azure_openai_deployment="gpt-4o-mini",
+        azure_openai_deployment="gpt-6-luna-critic",
     )
 
     try:
@@ -305,7 +305,7 @@ def test_unsupported_azure_speech_region_is_rejected() -> None:
         azure_speech_key="speech-key",
         azure_speech_region="southindia",
         azure_openai_endpoint="https://example.openai.azure.com/",
-        azure_openai_deployment="gpt-4o-mini",
+        azure_openai_deployment="gpt-6-luna-critic",
     )
 
     try:
@@ -326,7 +326,7 @@ def test_azure_speech_custom_endpoint_can_replace_region() -> None:
             "/tts/cognitiveservices/websocket/v1"
         ),
         azure_openai_endpoint="https://example.openai.azure.com/",
-        azure_openai_deployment="gpt-4o-mini",
+        azure_openai_deployment="gpt-6-luna-critic",
     )
 
     settings.validate()
@@ -341,7 +341,7 @@ def test_custom_speech_endpoint_does_not_require_region() -> None:
         azure_speech_key="speech-key",
         azure_speech_endpoint="https://speech-resource.cognitiveservices.azure.com",
         azure_openai_endpoint="https://example.openai.azure.com/",
-        azure_openai_deployment="gpt-4o-mini",
+        azure_openai_deployment="gpt-6-luna-critic",
     )
 
     settings.validate()
@@ -431,7 +431,7 @@ def test_azure_speech_uses_pipecat_tts_and_region(monkeypatch) -> None:
         azure_speech_key="speech-platform-key",
         azure_speech_region="eastus",
         azure_openai_endpoint="https://example.openai.azure.com/",
-        azure_openai_deployment="gpt-4o-mini",
+        azure_openai_deployment="gpt-6-luna-critic",
     )
 
     with TestClient(create_app(settings)) as client:
@@ -459,7 +459,7 @@ def test_azure_speech_tts_authentication_error_returns_gateway_error(monkeypatch
         azure_speech_key="speech-test-key",
         azure_speech_region="eastus",
         azure_openai_endpoint="https://example.openai.azure.com/",
-        azure_openai_deployment="gpt-4o-mini",
+        azure_openai_deployment="gpt-6-luna-critic",
     ))) as client:
         response = client.post("/api/speech", json={"text": "Namaste"})
 
@@ -480,7 +480,7 @@ def test_azure_speech_custom_endpoint_returns_mp3_content_type(monkeypatch) -> N
         azure_speech_region="eastus",
         azure_speech_endpoint="https://speech-resource.cognitiveservices.azure.com/",
         azure_openai_endpoint="https://example.openai.azure.com/",
-        azure_openai_deployment="gpt-4o-mini",
+        azure_openai_deployment="gpt-6-luna-critic",
     ))) as client:
         response = client.post("/api/speech", json={"text": "नमस्ते"})
 
@@ -572,7 +572,7 @@ def test_azure_speech_transcription_uses_server_stt(monkeypatch) -> None:
         azure_speech_key="speech-test-key",
         azure_speech_region="eastus",
         azure_openai_endpoint="https://example.openai.azure.com/",
-        azure_openai_deployment="gpt-4o-mini",
+        azure_openai_deployment="gpt-6-luna-critic",
     ))) as client:
         response = client.post(
             "/api/transcribe",
@@ -598,7 +598,7 @@ def test_azure_speech_stt_authentication_error_returns_gateway_error(monkeypatch
         azure_speech_key="speech-test-key",
         azure_speech_region="eastus",
         azure_openai_endpoint="https://example.openai.azure.com/",
-        azure_openai_deployment="gpt-4o-mini",
+        azure_openai_deployment="gpt-6-luna-critic",
     ))) as client:
         response = client.post(
             "/api/transcribe",
@@ -616,7 +616,7 @@ def test_azure_speech_transcription_rejects_invalid_audio_payloads() -> None:
         azure_speech_key="speech-test-key",
         azure_speech_region="eastus",
         azure_openai_endpoint="https://example.openai.azure.com/",
-        azure_openai_deployment="gpt-4o-mini",
+        azure_openai_deployment="gpt-6-luna-critic",
     )
     with TestClient(create_app(settings)) as client:
         wrong_type = client.post(

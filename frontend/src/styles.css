@@ -30,3 +30,28 @@ audio { display: none; }
 @media (max-width: 800px) { .app-shell { width: min(100% - 36px, 560px); }.layout { grid-template-columns: 1fr; gap: 25px; padding: 36px 0; }.intro { padding: 7px 2px 0; }.intro-copy { font-size: 14px; }.trust-note { margin-top: 22px; }.call-card { grid-row: 2; min-height: 510px; }.transcript-card { grid-column: 1; }.footer { align-items: flex-start; flex-direction: column; justify-content: center; gap: 7px; padding: 14px 0; }.topbar { height: 72px; }.secure-label { font-size: 11px; } }
 @media (max-width: 420px) { .app-shell { width: calc(100% - 28px); }.brand-logo { width: 145px; }.secure-label { gap: 5px; font-size: 10px; }.call-card { padding: 23px 18px; }.transcript-card { padding: 20px 19px 0; }.transcript-footer { margin: 0 -19px; padding: 12px 19px; }.start-button { min-width: 210px; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; scroll-behavior: auto !important; transition-duration: .01ms !important; } }
+
+.message-meta { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.asr-pill, .asr-badge {
+	font-size: 0.72rem; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+	letter-spacing: 0.02em;
+}
+.asr-pill { background: #eef4ff; color: #1d4ed8; border: 1px solid #bfdbfe; }
+.asr-high { background: #dcfce7; color: #166534; }
+.asr-medium { background: #fef9c3; color: #854d0e; }
+.asr-low { background: #fee2e2; color: #991b1b; }
+.pan-fallback-card {
+	margin: 12px 0; padding: 12px; border-radius: 12px;
+	background: #f8fafc; border: 1px solid #cbd5e1; text-align: left;
+}
+.pan-fallback-title { font-size: 0.82rem; font-weight: 600; margin: 0 0 8px; color: #0f172a; }
+.pan-fallback-row { display: flex; gap: 8px; }
+.pan-fallback-row input {
+	flex: 1; padding: 8px 10px; border: 1px solid #94a3b8; border-radius: 8px;
+	font-family: monospace; letter-spacing: 0.08em; text-transform: uppercase;
+}
+.pan-fallback-row button {
+	padding: 8px 14px; border: none; border-radius: 8px; background: #0052cc;
+	color: #fff; font-weight: 600; cursor: pointer;
+}
+.pan-fallback-error { display: block; margin-top: 6px; font-size: 0.78rem; color: #b91c1c; }
